@@ -19,17 +19,16 @@ Co robi:
 
 Dostęp do danych: S3 Copernicus Data Space Ecosystem (https://eodata.dataspace.copernicus.eu) z kluczami użytkownika
 w pliku cdse_creds.cfg (format AWS, jak dla s5cmd; patrz cdse.py). Nie potrzeba montażu /eodata ani VM CREODIAS.
-Pliki GeoParquet MajorTOM (ok. 1.2 GB każdy) nie są pobierane w całości: czytamy tylko kolumnę tile_id
+Pliki GeoParquet MajorTOM (średnio ok. 2.2 GB, do 3.5 GB) nie są pobierane w całości: czytamy tylko kolumnę tile_id
 i te grupy wierszy (row groups), w których leżą potrzebne komórki, a z GeoTIFF (COG) tylko okna nad naszymi miejscami.
 
 Uruchomienie:
     python prepare_cache_lights.py [--creds cdse_creds.cfg] [--profile default] [--out cache_lights]
-Czas: kilkanaście-kilkadziesiąt minut (zależnie od łącza), wynik ok. 15 MB na dysku.
+Czas: ok. 7 min (zmierzone 2026-12-01, 3 wątki), szczyt RAM ok. 3 GB, wynik ok. 40 MB na dysku.
 """
 import argparse
 import json
 import time
-import warnings
 import zlib
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -57,8 +56,6 @@ YEARS = range(2015, 2025)                         # lata dostępne w MajorTOM Co
 POP_YEARS = range(2015, 2022)                     # GHS-POP w OpenLandMap kończy się na 2021
 RES = 250                                         # m
 MT_DIR = "eodata/geoAI-training/MajorTOM/Core-VIIRS-Nighttime-Light"   # ścieżka w S3 (pyarrow)
-warnings.filterwarnings("ignore", message="Mean of empty slice")
-AGG = 8                                           # 1056 px x 10 m -> 132 px x 80 m przy odczycie każdej komórki
 MT_LAYERS = {"avg": ("average", "<f4"), "avgmask": ("average_masked", "<f4"), "cfcvg": ("cf_cvg", "<u2")}
 LIGHTS = "/vsis3/eodata/auxdata/external/nightlights_average_viirs_v21/arco/nightlights_average_viirs_v21_m_500m_s_{y}0101_{y}1231_go_epsg_4326_v20230823.tif"
 POP = "/vsis3/eodata/auxdata/external/pop_count_ghs_jrc/arco/pop_count_ghs_jrc_m_100m_s_{y}0101_{y}1231_go_epsg_4326_v20230620.tif"
@@ -230,6 +227,13 @@ def mt_cells_for_windows():
     return cells
 
 
+def raster(blob, dtype):
+    """Rozpakowuje warstwę komórki MajorTOM (zlib) do kwadratowej tablicy float32 (1056 x 1056 px po 10 m)."""
+    a = np.frombuffer(zlib.decompress(blob), dtype=dtype)
+    n = int(round(np.sqrt(a.size)))
+    return a.reshape(n, n).astype(np.float32)
+
+
 def mt_read_year(year, cells):
     """Czyta warstwy MT_LAYERS dla potrzebnych komórek z plików danego roku. Zwraca {tile_id: dict(crs, gt, warstwy, file)}."""
     yy = str(year)[2:]
@@ -255,16 +259,12 @@ def mt_read_year(year, cells):
                 for g, items in need.items():
                     t = pf.read_row_group(g, columns=cols)
                     for r, tid in items:
-                        gt = list(t.column("geotransform")[r].as_py())
-                        gt[1] *= AGG                               # piksel 10 m -> 80 m (VIIRS i tak widzi ok. 460-750 m)
-                        gt[5] *= AGG
-                        d = {"crs": t.column("crs")[r].as_py(), "gt": gt, "file": f.split("/")[-1]}
+                        d = {"crs": t.column("crs")[r].as_py(), "gt": t.column("geotransform")[r].as_py(),
+                             "file": f.split("/")[-1]}
+                        # trzymamy spakowane bajty (zlib, ok. 0.1 MB na warstwę); rozpakowanie dopiero w raster(),
+                        # bo 688 komórek x 3 warstwy rozpakowane od razu to ok. 9 GB RAM
                         for key, (col, dt) in MT_LAYERS.items():
-                            a = np.frombuffer(zlib.decompress(t.column(col)[r].as_py()), dtype=dt)
-                            n = int(round(np.sqrt(a.size)))
-                            # od razu uśredniamy bloki AGG x AGG: 688 komórek x 3 warstwy w 10 m to ok. 9 GB RAM, w 80 m ok. 150 MB
-                            b = a.reshape(n // AGG, AGG, n // AGG, AGG).astype(np.float32)
-                            d[key] = np.nanmean(b, axis=(1, 3)).astype(np.float32)
+                            d[key] = t.column(col)[r].as_py()
                         res[tid] = d
                 return res
             except Exception as e:
@@ -300,7 +300,7 @@ def build_lights_majortom():
                     if tid not in data:
                         continue
                     d = data[tid]
-                    reproject(d[key], dst, src_transform=Affine.from_gdal(*d["gt"]), src_crs=d["crs"],
+                    reproject(raster(d[key], MT_LAYERS[key][1]), dst, src_transform=Affine.from_gdal(*d["gt"]), src_crs=d["crs"],
                               dst_transform=dst_tr, dst_crs=f"EPSG:{epsg}", resampling=Resampling.average,
                               src_nodata=np.nan, dst_nodata=np.nan, init_dest_nodata=False)
                 with rasterio.open(CACHE / f"{pid}_{key}_{year}.tif", "w", driver="GTiff", width=W, height=H, count=1,
